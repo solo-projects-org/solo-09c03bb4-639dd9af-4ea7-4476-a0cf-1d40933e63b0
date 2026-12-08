@@ -1,0 +1,29 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: park-peak-accounting:1.0.0
+    container_name: park-peak-accounting
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内 SQLite 文件放在挂载卷中，重建容器数据不丢
+      DB_PATH: /data/accounting.db
+      # 开放 /api/v1/admin/load-demo 重置接口，供可重现走查使用；
+      # 生产部署可改为 0 并通过 scripts/seed_demo.py 初始化。
+      ENABLE_DEMO_ENDPOINTS: "1"
+      TZ: UTC
+    volumes:
+      - accounting-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  accounting-data:
+    name: park_peak_accounting_data

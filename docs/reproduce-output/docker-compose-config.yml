@@ -1,0 +1,41 @@
+name: workspace
+services:
+  api:
+    build:
+      context: /workspace
+      dockerfile: Dockerfile
+    container_name: park-peak-accounting
+    environment:
+      DB_PATH: /data/accounting.db
+      ENABLE_DEMO_ENDPOINTS: "1"
+      TZ: UTC
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)
+      timeout: 5s
+      interval: 10s
+      retries: 10
+      start_period: 5s
+    image: park-peak-accounting:1.0.0
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        target: 8000
+        published: "8000"
+        protocol: tcp
+    restart: unless-stopped
+    volumes:
+      - type: volume
+        source: accounting-data
+        target: /data
+        volume: {}
+networks:
+  default:
+    name: workspace_default
+volumes:
+  accounting-data:
+    name: park_peak_accounting_data

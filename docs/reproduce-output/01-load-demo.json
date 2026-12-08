@@ -1,0 +1,1 @@
+{"ok":true,"loaded":"demo-scenario-v1","data_revision":1,"sites":[["PARK-01","示范园区A-补报主线"],["PARK-02","示范园区B-恢复期截断"],["PARK-03","示范园区C-基准日不足"]],"main_activity_id":"ACT-20261118-PARK01-MAIN","supplement":{"site_id":"PARK-01","hour":"2026-11-18T11:00:00Z","kwh":85.0}}
