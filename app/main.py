@@ -297,25 +297,14 @@ def accounting_query(
 
 @app.get(f"{API_PREFIX}/sites/{{site_id}}/accounting", tags=["accounting"])
 def accounting_for_site(site_id: str, conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
-    """按场汇总：返回该场地全部活动的核算结果（不逐条落库）。"""
-    service.ensure_site(conn, site_id)
-    activities = service.list_activities(conn, site_id=site_id)
-    results = [
-        service.compute_accounting(conn, site_id, a["activity_id"], persist=False)
-        for a in activities
-    ]
-    summary = [
-        {
-            "activity_id": r["activity"]["activity_id"],
-            "activity_date": r["activity"]["activity_date"],
-            "status": r["status"],
-            "metrics": r["metrics"],
-            "pending_reasons": r["pending_reasons"],
-            "accounting_run_id": r.get("accounting_run_id"),
-        }
-        for r in results
-    ]
-    return {"site_id": site_id, "activity_count": len(results), "accounting": summary, "details": results}
+    """按场汇总：返回该场地全部活动的核算结果（不逐条落库）。
+
+    整份汇总在服务层的单个只读快照事务内完成：活动清单、下一场活动、
+    基准日与生效电量取自同一份已提交数据，所有明细 ``data_revision`` 一致；
+    查询期间其它请求的补报/复核/活动增删可正常提交，且不会使本次汇总 404
+    或混用退回前后电量。本接口只读，不写 ``accounting_runs``。
+    """
+    return service.compute_site_accounting(conn, site_id)
 
 
 @app.get(f"{API_PREFIX}/accounting/runs", tags=["accounting"])

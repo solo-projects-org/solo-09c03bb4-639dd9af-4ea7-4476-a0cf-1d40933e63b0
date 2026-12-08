@@ -95,11 +95,18 @@ INSERT OR IGNORE INTO meta(key, value) VALUES ('dataset_revision', '0');
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:
-    """打开一个连接。使用 autocommit 模式，事务由服务层显式控制。"""
+    """打开一个连接。使用 autocommit 模式，事务由服务层显式控制。
+
+    ``check_same_thread=False``：FastAPI 依赖注入创建的连接可能在线程池的
+    不同工作线程中执行与关闭；事务边界完全由服务层显式 ``BEGIN/COMMIT``
+    控制（autocommit 隔离），不存在隐式共享事务，因此允许跨线程使用。
+    """
     path = db_path or config.DB_PATH
     if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn = sqlite3.connect(
+        path, timeout=30, isolation_level=None, check_same_thread=False
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")

@@ -2,6 +2,11 @@
 
 所有核算都在单个 SQLite 只读事务中完成：事务开始后的第一次读建立快照，
 因此一次查询涉及的活动、生效电量、基准日选择始终来自同一份已提交数据。
+
+按场汇总（``compute_site_accounting``）尤其如此：整场全部活动的清单读取、
+逐场核算共用同一个读事务快照，保证汇总内每条明细的 ``data_revision`` 一致，
+且汇总进行中其它请求提交的补报/更正/复核/活动增删要么整体可见（下一次查询）、
+要么整体不可见（本次查询），不会出现退回前后电量混用或清单活动中途消失导致 404。
 """
 
 from __future__ import annotations
@@ -670,75 +675,99 @@ def _snapshot_hash(revision: int, payload: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def compute_accounting(
-    conn: sqlite3.Connection,
-    site_id: str,
-    activity_id: str,
-    *,
-    persist: bool = True,
+def _load_accounting_snapshot(
+    conn: sqlite3.Connection, site_id: str, activity_id: str
 ) -> dict[str, Any]:
-    """按任务口径计算单场活动的削峰 / 反弹 / 净削减。"""
-    # 单个读事务 = 同一份已提交数据快照。
-    conn.execute("BEGIN")
-    try:
-        act_row = conn.execute(
-            "SELECT * FROM response_activities WHERE activity_id=?", (activity_id,)
-        ).fetchone()
-        if act_row is None:
-            raise NotFoundError("activity", activity_id)
-        if act_row["site_id"] != site_id:
-            raise NotFoundError("activity", f"{site_id}/{activity_id}")
-        site_row = ensure_site(conn, site_id)
-        revision = get_revision(conn)
+    """在调用方已开启的事务内，读取单场核算所需的全部数据。
 
-        act = activity_dict(act_row)
-        next_row = find_next_activity(conn, site_id, act_row)
-        next_act = activity_dict(next_row) if next_row is not None else None
-        recovery = build_recovery(act, next_act)
+    本函数不自行开关事务，因此既可用于单场核算的独立读事务，也可作为
+    按场汇总大快照事务中的逐场读取——所有读取都落在同一份数据库快照上。
+    """
+    act_row = conn.execute(
+        "SELECT * FROM response_activities WHERE activity_id=?", (activity_id,)
+    ).fetchone()
+    if act_row is None:
+        raise NotFoundError("activity", activity_id)
+    if act_row["site_id"] != site_id:
+        raise NotFoundError("activity", f"{site_id}/{activity_id}")
+    site_row = ensure_site(conn, site_id)
+    revision = get_revision(conn)
 
-        activity_hours: list[str] = act["hours"]
-        recovery_hours: list[str] = recovery["hours"]
-        window_hours = activity_hours + recovery_hours
-        required_hour_ints = sorted({int(k[11:13]) for k in window_hours})
+    act = activity_dict(act_row)
+    next_row = find_next_activity(conn, site_id, act_row)
+    next_act = activity_dict(next_row) if next_row is not None else None
+    recovery = build_recovery(act, next_act)
 
-        activity_day = parse_date(act["activity_date"])
-        baseline_days, scanned_days = select_baseline_days(
-            conn, site_id, activity_day, required_hour_ints
-        )
+    activity_hours: list[str] = act["hours"]
+    recovery_hours: list[str] = recovery["hours"]
+    window_hours = activity_hours + recovery_hours
+    required_hour_ints = sorted({int(k[11:13]) for k in window_hours})
 
-        all_keys = list(window_hours)
-        for d in baseline_days:
-            all_keys.extend(hour_key_for(d, h) for h in required_hour_ints)
-        readings_map: dict[str, sqlite3.Row] = {}
-        if all_keys:
-            placeholders = ",".join("?" for _ in all_keys)
-            for r in conn.execute(
-                f"SELECT * FROM hourly_readings WHERE site_id=? AND hour IN ({placeholders})",
-                [site_id, *all_keys],
-            ).fetchall():
-                readings_map[r["hour"]] = r
+    activity_day = parse_date(act["activity_date"])
+    baseline_days, scanned_days = select_baseline_days(
+        conn, site_id, activity_day, required_hour_ints
+    )
 
-        snapshot_hash = _snapshot_hash(
-            revision,
-            {
-                "activity_id": activity_id,
-                "window_hours": window_hours,
-                "baseline_days": [d.isoformat() for d in baseline_days],
-                "readings": [
-                    {
-                        "hour": k,
-                        "kwh": readings_map[k]["kwh"],
-                        "report_id": readings_map[k]["effective_report_id"],
-                        "version": readings_map[k]["version"],
-                    }
-                    for k in sorted(readings_map)
-                ],
-            },
-        )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+    all_keys = list(window_hours)
+    for d in baseline_days:
+        all_keys.extend(hour_key_for(d, h) for h in required_hour_ints)
+    readings_map: dict[str, sqlite3.Row] = {}
+    if all_keys:
+        placeholders = ",".join("?" for _ in all_keys)
+        for r in conn.execute(
+            f"SELECT * FROM hourly_readings WHERE site_id=? AND hour IN ({placeholders})",
+            [site_id, *all_keys],
+        ).fetchall():
+            readings_map[r["hour"]] = r
+
+    snapshot_hash = _snapshot_hash(
+        revision,
+        {
+            "activity_id": activity_id,
+            "window_hours": window_hours,
+            "baseline_days": [d.isoformat() for d in baseline_days],
+            "readings": [
+                {
+                    "hour": k,
+                    "kwh": readings_map[k]["kwh"],
+                    "report_id": readings_map[k]["effective_report_id"],
+                    "version": readings_map[k]["version"],
+                }
+                for k in sorted(readings_map)
+            ],
+        },
+    )
+    return {
+        "site_id": site_id,
+        "site_row": site_row,
+        "revision": revision,
+        "act": act,
+        "next_act": next_act,
+        "recovery": recovery,
+        "activity_hours": activity_hours,
+        "recovery_hours": recovery_hours,
+        "required_hour_ints": required_hour_ints,
+        "baseline_days": baseline_days,
+        "scanned_days": scanned_days,
+        "readings_map": readings_map,
+        "snapshot_hash": snapshot_hash,
+    }
+
+
+def _assemble_accounting_result(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """根据快照数据纯计算并组装核算响应（不读库、不写库）。"""
+    site_id = snapshot["site_id"]
+    site_row = snapshot["site_row"]
+    revision = snapshot["revision"]
+    act = snapshot["act"]
+    recovery = snapshot["recovery"]
+    activity_hours = snapshot["activity_hours"]
+    recovery_hours = snapshot["recovery_hours"]
+    required_hour_ints = snapshot["required_hour_ints"]
+    baseline_days = snapshot["baseline_days"]
+    scanned_days = snapshot["scanned_days"]
+    readings_map = snapshot["readings_map"]
+    snapshot_hash = snapshot["snapshot_hash"]
 
     # ---- 组装基准与逐小时明细（纯计算，不再读库） ----
     baseline_days_iso = [d.isoformat() for d in baseline_days]
@@ -839,7 +868,7 @@ def compute_accounting(
             ),
         }
 
-    result: dict[str, Any] = {
+    return {
         "status": "computed" if computed else "pending_verification",
         "pending_reasons": pending_reasons,
         "site_id": site_id,
@@ -875,6 +904,31 @@ def compute_accounting(
         "computed_at": now_iso(),
     }
 
+
+def compute_accounting(
+    conn: sqlite3.Connection,
+    site_id: str,
+    activity_id: str,
+    *,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """按任务口径计算单场活动的削峰 / 反弹 / 净削减。
+
+    读取阶段在单个延迟读事务内完成（事务内首次读建立快照），随后提交、
+    在事务外做纯计算；``persist=True`` 时再以独立写事务落一条
+    ``accounting_runs`` 留痕。
+    """
+    # 单个读事务 = 同一份已提交数据快照。
+    conn.execute("BEGIN")
+    try:
+        snapshot = _load_accounting_snapshot(conn, site_id, activity_id)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    result = _assemble_accounting_result(snapshot)
+
     run_id: Optional[int] = None
     if persist:
         with transaction(conn, immediate=True):
@@ -889,8 +943,8 @@ def compute_accounting(
                     site_id,
                     activity_id,
                     result["status"],
-                    snapshot_hash,
-                    revision,
+                    snapshot["snapshot_hash"],
+                    snapshot["revision"],
                     json.dumps(
                         {"site_id": site_id, "activity_id": activity_id},
                         ensure_ascii=False,
@@ -906,6 +960,64 @@ def compute_accounting(
                 (json.dumps(result, ensure_ascii=False, sort_keys=True), run_id),
             )
     return result
+
+
+def compute_site_accounting(conn: sqlite3.Connection, site_id: str) -> dict[str, Any]:
+    """按场汇总：该场地全部活动在**同一个读事务快照**内完成核算。
+
+    一致性保证
+    ----------
+    - 活动清单、决定恢复期的下一场活动、基准日筛选与全部生效电量，都从事务
+      首次读建立的同一份已提交快照读取；其它连接在本事务期间提交的
+      补报/更正/复核/活动增删对本次查询整体不可见，因此每条明细的
+      ``data_revision`` 必然相同，也不会出现清单活动中途被删导致的 404。
+    - 查询本身只读：不写入 ``accounting_runs`` 或任何业务表；事务结束后
+      下一次无并发写入的查询即看到最新已提交数据。
+    """
+    conn.execute("BEGIN")
+    try:
+        # 场地不存在仍按既有约定返回 404（在快照事务内判定并回滚）。
+        ensure_site(conn, site_id)
+        act_rows = conn.execute(
+            """
+            SELECT * FROM response_activities
+             WHERE site_id=?
+             ORDER BY activity_date, start_hour, activity_id
+            """,
+            (site_id,),
+        ).fetchall()
+        snapshots = [
+            _load_accounting_snapshot(conn, site_id, row["activity_id"])
+            for row in act_rows
+        ]
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+    results = [_assemble_accounting_result(snap) for snap in snapshots]
+    revisions = {snap["revision"] for snap in snapshots}
+    if len(revisions) > 1:  # 理论上不可达：同一事务内修订号恒定
+        raise RuntimeError(
+            f"按场汇总快照内 data_revision 不一致: {sorted(revisions)}"
+        )
+    summary = [
+        {
+            "activity_id": r["activity"]["activity_id"],
+            "activity_date": r["activity"]["activity_date"],
+            "status": r["status"],
+            "metrics": r["metrics"],
+            "pending_reasons": r["pending_reasons"],
+            "accounting_run_id": r.get("accounting_run_id"),
+        }
+        for r in results
+    ]
+    return {
+        "site_id": site_id,
+        "activity_count": len(results),
+        "accounting": summary,
+        "details": results,
+    }
 
 
 def list_accounting_runs(

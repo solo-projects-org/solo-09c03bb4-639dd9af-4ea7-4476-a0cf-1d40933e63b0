@@ -8,7 +8,8 @@
 - 技术栈：FastAPI 0.115 + Pydantic v2 + SQLite（标准库 `sqlite3`，WAL）+ Uvicorn
 - 启动方式：`docker compose up -d --build`（或本地 venv + uvicorn）
 - 可重现走查：`bash scripts/reproduce.sh`（38 项关键断言全部通过，证据在 `docs/reproduce-output/`）
-- 自动化测试：`19 passed`（`tests/`，覆盖窗口截断、基准选择、数学口径、复核退回、HTTP 全链路）
+- 并发一致性试跑：`make concurrent-check`（汇总查询进行中并发退回改报、增删活动）
+- 自动化测试：`29 passed`（`tests/`，覆盖窗口截断、基准选择、数学口径、复核退回、HTTP 全链路、按场汇总单快照并发一致性）
 
 ---
 
@@ -29,7 +30,8 @@
 | 附上所用基准日 | `baseline.used_days`（最近在前）+ `baseline.hourly_mean_kwh` + `baseline.series`（每个基准日的逐小时值） |
 | 缺报或凑不齐基准日 → 待核、暂不出数 | `status="pending_verification"`，`metrics=null`，`pending_reasons` 给出 `missing_actuals` / `insufficient_baseline_days` 及缺失小时/已找到天数 |
 | 补报与复核可交错 | 报数与复核是独立提交的事务；不同场地/小时互不阻塞；同一小时同时只允许一笔待复核改报 |
-| 一次查询只按同一份已提交数据核算 | 每次核算在单个 SQLite 读事务快照内完成；响应回传 `data_revision` 与输入 `snapshot_hash`；每次查询落库 `accounting_runs`，可按 `run_id` 回放 |
+| 一次查询只按同一份已提交数据核算 | 每次核算在单个 SQLite 读事务快照内完成；响应回传 `data_revision` 与输入 `snapshot_hash`；单场入口每次查询落库 `accounting_runs`，可按 `run_id` 回放 |
+| 按场汇总内各明细取自同一份已提交数据、`data_revision` 一致 | `compute_site_accounting`：整场全部活动的清单、下一场活动、基准日、生效电量在**同一个读事务快照**内读取；查询期间其它请求的补报/更正/复核/活动增删对本次汇总整体不可见，故不会混用退回前后电量，清单活动被并发删除也不会 404；汇总只读不落库，写入提交后的下一次查询即用新数据 |
 | 改报被退回后仍按原数据出数 | 更正提交后作为当前提交数据临时生效；`/reviews/{id}/reject` 把该小时生效值还原为 `prev_report_id` 原报告；退回后查询即恢复原数（走查中 53 → 43） |
 | Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（卷持久化 `/data`，健康检查） |
 | 可重现补报前后结果的 API 请求 | `scripts/reproduce.sh`（curl 序列）+ `scripts/verify_reproduce.py` 断言 + `docs/reproduce-output/*.json` 真实响应 |
@@ -374,7 +376,7 @@ curl -s -X POST http://localhost:8000/api/v1/reviews/<report_id>/reject \
 | GET | `/reviews?state=pending&site_id=` | 待复核改报列表 |
 | GET | `/sites/{site_id}/activities/{activity_id}/accounting` | **主核算接口**（落库 run） |
 | GET | `/accounting?site_id=&activity_id=` | 同上，查询参数形式 |
-| GET | `/sites/{site_id}/accounting` | 按场汇总全部活动（不落库） |
+| GET | `/sites/{site_id}/accounting` | 按场汇总全部活动（单快照、不落库；明细 `data_revision` 一致，并发写入不致 404/混用） |
 | GET | `/accounting/runs?site_id=&limit=` | 历史核算记录 |
 | GET | `/accounting/runs/{run_id}` | 回放某次核算完整结果 |
 | POST | `/admin/load-demo` | 重置并载入固定示范场景（需 `ENABLE_DEMO_ENDPOINTS=1`） |
@@ -413,7 +415,10 @@ meta(key PK, value)                        -- dataset_revision
 ```
 
 并发：写入使用 `BEGIN IMMEDIATE` 串行化“校验+写入”；SQLite WAL + `busy_timeout=30s`；
-外键开启。
+外键开启。读核算（含按场汇总）在单个延迟读事务内完成，事务首次读建立快照，
+保证一次查询内活动清单、下一场活动、基准日与生效电量同属一份已提交数据；
+连接以 `check_same_thread=False` 创建，配合每请求独立连接与服务层显式事务，
+允许 FastAPI 线程池在不同工作线程中使用/关闭连接。
 
 ---
 
@@ -421,7 +426,7 @@ meta(key PK, value)                        -- dataset_revision
 
 ```bash
 $ .venv/bin/python -m pytest tests/ -q
-19 passed, 1 warning in 1.02s
+29 passed, 1 warning
 ```
 
 覆盖：UTC 整点解析与非法输入；恢复期四种截断（满 2h / 下一场 / 相邻零时长 / 日界，
@@ -429,12 +434,18 @@ $ .venv/bin/python -m pytest tests/ -q
 带负项的反弹符号约定与快照哈希稳定性；活动重叠 409 与首尾相接放行；
 补报前后 HTTP 全链路数字；更正 pending→退回还原→再更正通过；
 PARK-02 三种截断与 PARK-03 基准不足；批量原子性；补报/复核跨场地交错；
-核算 run 落库与回放；校验/404/409 信封。完整 verbose 日志：
-`docs/reproduce-output/pytest.log`。
+核算 run 落库与回放；校验/404/409 信封；**按场汇总单快照并发一致性**
+（查询中并发改报/退回/活动增删时，明细 `data_revision` 恒一致、不 404、
+不落库，写入停止后下一次查询整体可见）与单场入口留档回放不变。
 
 ```bash
 $ bash scripts/reproduce.sh
 ... 断言通过 38 项；失败 0 项。 ✅ 全部关键数字与状态符合预期。
+
+$ make concurrent-check   # 真实 uvicorn 上多线程并发写入 + 汇总查询
+... 并发期间每次汇总均为 200，且全部明细 data_revision 一致
+    写入停止后的下一次查询整体使用最新已提交数据
+    汇总接口只读，未写入 accounting_runs
 ```
 
 另有 `docker compose config` 校验退出码 0（证据
